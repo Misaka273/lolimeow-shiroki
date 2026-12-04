@@ -120,6 +120,10 @@ class Shiroki_Media_Library_UI {
                 'adminUrl' => admin_url(),
                 'nonce' => wp_create_nonce('shiroki_media_nonce'),
                 'mediaFormNonce' => wp_create_nonce('media-form'),
+                // 📤 媒体库页上传走主题自己的 admin-ajax 通道（与媒体弹窗同一接口）
+                'uploadAction' => 'shiroki_upload_media_modal',
+                'uploadNonce' => wp_create_nonce('shiroki_media_modal_nonce'),
+                'maxUploadSize' => (int) wp_max_upload_size(),
                 'strings' => array(
                     'copySuccess' => '✅ 已复制到剪贴板',
                     'copyError' => '❌ 复制失败',

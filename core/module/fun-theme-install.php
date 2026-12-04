@@ -1,5 +1,5 @@
 <?php
-/** Keep this theme's upload directory stable and retain the site's image tree. */
+/** Identify this theme independently of the ZIP name, keep its directory stable and retain site images. */
 if (!defined('ABSPATH')) {
     exit;
 }
@@ -49,6 +49,9 @@ function shiroki_theme_install_options($options) {
     if (($extra['type'] ?? '') !== 'theme' || ($extra['action'] ?? '') !== 'install') {
         return $options;
     }
+    // The theme identity is only available after extraction; remember this run for delayed replacement.
+    $options['hook_extra']['shiroki_install_destination'] = $options['destination'];
+    $options['hook_extra']['shiroki_install_operation'] = wp_generate_password(20, false, false);
     $slug = shiroki_theme_install_package_slug($options);
     if ($slug === '') {
         return $options;
@@ -71,8 +74,8 @@ function shiroki_theme_install_options($options) {
     return $options;
 }
 
-function shiroki_theme_prepare_error($step) {
-    return new WP_Error('shiroki_theme_prepare_failed', '主题安装准备失败，现有主题尚未替换。', $step);
+function shiroki_theme_prepare_error($step, $message = '') {
+    return new WP_Error('shiroki_theme_prepare_failed', $message !== '' ? $message : '主题安装准备失败，现有主题尚未替换。', $step);
 }
 
 /** Lexical checks keep every staging mutation inside the unpacked package. */
@@ -86,8 +89,68 @@ function shiroki_theme_staging_contains($path, $root, $allow_root = false) {
     return ($allow_root && $path === $root) || strpos($path, $root . '/') === 0;
 }
 
-/** Runs after Theme_Upgrader::check_package(), before core moves the old theme. */
-add_filter('upgrader_source_selection', 'shiroki_fix_upgrader_source_selection', 20, 4);
+/** Theme headers identifying this theme, independent of the installed directory state. */
+function shiroki_theme_headers_are_own($headers) {
+    return is_string($headers) && (preg_match('/^[ \t\/*#@]*Text Domain:\s*lolimeow-shiroki\s*(?:\*\/)?\s*$/mi', $headers)
+        || preg_match('/^[ \t\/*#@]*Theme Name:\s*lolimeow-纸鸢版\s*(?:\*\/)?\s*$/mi', $headers));
+}
+
+/** Whether a directory is this theme's root, judged only by its own style.css headers. */
+function shiroki_theme_own_root($dir) {
+    global $wp_filesystem;
+    if (!is_string($dir) || $dir === '' || !$wp_filesystem->is_dir($dir)) {
+        return false;
+    }
+    return shiroki_theme_headers_are_own($wp_filesystem->get_contents(trailingslashit($dir) . 'style.css'));
+}
+
+/** Safe direct child directories of an unpacked package directory. */
+function shiroki_theme_package_directories($dir) {
+    global $wp_filesystem;
+    $directories = array();
+    $files = $wp_filesystem->dirlist(trailingslashit($dir));
+    if (!is_array($files)) {
+        return $directories;
+    }
+    foreach ($files as $name => $file) {
+        if ($name === '.' || $name === '..' || basename(str_replace('\\', '/', $name)) !== (string) $name) {
+            continue;
+        }
+        if (($file['type'] ?? '') === 'd') {
+            $directories[] = untrailingslashit(trailingslashit($dir) . $name);
+        }
+    }
+    return $directories;
+}
+
+/** Locate this theme's real root: the source root, or exactly one directory up to two levels below it. */
+function shiroki_theme_locate_package_root($source) {
+    $source = untrailingslashit($source);
+    if (shiroki_theme_own_root($source)) {
+        return $source;
+    }
+    $candidates = array();
+    foreach (shiroki_theme_package_directories($source) as $child) {
+        if (shiroki_theme_own_root($child)) {
+            $candidates[] = $child;
+            continue;
+        }
+        foreach (shiroki_theme_package_directories($child) as $nested) {
+            if (shiroki_theme_own_root($nested)) {
+                $candidates[] = $nested;
+            }
+        }
+    }
+    return 1 === count($candidates) ? $candidates[0] : false;
+}
+
+/** An update targets this theme when its slug is this theme's own directory or a readable own installation. */
+function shiroki_theme_update_targets_own_theme($slug) {
+    return $slug === shiroki_theme_directory_slug() || shiroki_theme_is_own_installation($slug);
+}
+
+/** Runs before Theme_Upgrader::check_package(), so a wrapped package root is normalized before core demands style.css. */
+add_filter('upgrader_source_selection', 'shiroki_fix_upgrader_source_selection', 5, 4);
 function shiroki_fix_upgrader_source_selection($source, $remote_source, $upgrader, $hook_extra) {
     global $wp_filesystem;
     if (is_wp_error($source) || !($upgrader instanceof Theme_Upgrader)) {
@@ -99,34 +162,45 @@ function shiroki_fix_upgrader_source_selection($source, $remote_source, $upgrade
         return $source;
     }
     $original_source = $source;
-    $target = $hook_extra['shiroki_install_target'] ?? '';
+    $target = '';
     if ($action === 'update') {
+        // Bulk updates pass only theme/temp_backup; the installed directory may be broken or missing.
         $target = $hook_extra['theme'] ?? '';
-        if ($target === '' || !shiroki_theme_is_own_installation($target)) {
-            return $source;
+        if ($target === '' || !shiroki_theme_update_targets_own_theme($target)) {
+            return $original_source;
         }
+    } else {
+        $target = $hook_extra['shiroki_install_target'] ?? '';
     }
     $source = trailingslashit($source);
     $remote_source = trailingslashit($remote_source);
-    $headers = $wp_filesystem->get_contents($source . 'style.css');
-    $own_package = is_string($headers) && (preg_match('/^[ \t\/*#@]*Text Domain:\s*lolimeow-shiroki\s*(?:\*\/)?\s*$/mi', $headers)
-        || preg_match('/^[ \t\/*#@]*Theme Name:\s*lolimeow-纸鸢版\s*(?:\*\/)?\s*$/mi', $headers));
-    if (!$own_package) {
-        return $target !== '' ? shiroki_theme_prepare_error('package_identity') : $original_source;
+    if (!shiroki_theme_staging_contains($remote_source, trailingslashit($wp_filesystem->wp_content_dir()) . 'upgrade')
+        || !shiroki_theme_staging_contains($source, $remote_source, true)) {
+        return $target !== '' ? shiroki_theme_prepare_error('staging_path') : $original_source;
+    }
+
+    // Release archives may add wrapper directories, so look for this theme's root below the unpacked root too.
+    $package_root = shiroki_theme_locate_package_root($source);
+    if ($package_root === false) {
+        if ($action === 'update' || $target !== '') {
+            return shiroki_theme_prepare_error('package_theme_root', '主题更新包缺少 style.css 或主题根目录，现装主题尚未替换。');
+        }
+        return $original_source;
     }
     if ($target === '') {
-        $target = $hook_extra['shiroki_package_slug'] ?? shiroki_theme_directory_slug();
+        // Package headers identify this theme even when a release ZIP or its wrapper has another name.
+        // WordPress derives the final theme directory from basename($source), so always use our installed slug.
+        $target = shiroki_theme_directory_slug();
     } elseif ($action === 'install' && ($hook_extra['shiroki_package_slug'] ?? '') !== $target) {
         return shiroki_theme_prepare_error('package_target');
     }
     if (shiroki_theme_zip_slug($target . '.zip') !== $target
-        || !shiroki_theme_staging_contains($remote_source, trailingslashit($wp_filesystem->wp_content_dir()) . 'upgrade')
-        || !shiroki_theme_staging_contains($source, $remote_source, true)) {
+        || !shiroki_theme_staging_contains($package_root, $source, true)) {
         return shiroki_theme_prepare_error('staging_path');
     }
 
     // Prepare a clean, predictably named source without touching the installation.
-    $files = $wp_filesystem->dirlist($source);
+    $files = $wp_filesystem->dirlist(trailingslashit($package_root));
     if ($files === false) {
         return shiroki_theme_prepare_error('source_read');
     }
@@ -140,12 +214,12 @@ function shiroki_fix_upgrader_source_selection($source, $remote_source, $upgrade
         return shiroki_theme_prepare_error('stage_create');
     }
     $prepared = trailingslashit($stage) . $target;
-    if (untrailingslashit(wp_normalize_path($source)) === untrailingslashit(wp_normalize_path($remote_source))) {
+    if (untrailingslashit(wp_normalize_path($package_root)) === untrailingslashit(wp_normalize_path($remote_source))) {
         if (!$wp_filesystem->mkdir($prepared, FS_CHMOD_DIR)) {
             return shiroki_theme_prepare_error('theme_stage_create');
         }
         foreach ($files as $name => $file) {
-            $from = $source . $name;
+            $from = trailingslashit($package_root) . $name;
             $to = trailingslashit($prepared) . $name;
             $moved = $wp_filesystem->is_dir($from) ? move_dir($from, $to) : $wp_filesystem->move($from, $to);
             if (is_wp_error($moved)) {
@@ -156,13 +230,16 @@ function shiroki_fix_upgrader_source_selection($source, $remote_source, $upgrade
             }
         }
     } else {
-        $moved = move_dir($source, $prepared);
+        $moved = move_dir($package_root, $prepared);
         if (is_wp_error($moved)) {
             return $moved;
         }
         if (!$moved) {
             return shiroki_theme_prepare_error('source_move');
         }
+    }
+    if (!$wp_filesystem->is_file(trailingslashit($prepared) . 'style.css')) {
+        return shiroki_theme_prepare_error('theme_stage_style', '主题更新包归一化后缺少 style.css，现装主题尚未替换。');
     }
 
     $installed_root = $wp_filesystem->find_folder(get_theme_root($target));
@@ -189,3 +266,8 @@ function shiroki_fix_upgrader_source_selection($source, $remote_source, $upgrade
     }
     return trailingslashit($prepared);
 }
+
+// Header-based installs need a delayed backup, after core has validated the normalized package.
+require_once __DIR__ . '/class-theme-overwrite.php';
+add_filter('upgrader_source_selection', array('Shiroki_Theme_Overwrite', 'track_result'), 1, 4);
+add_filter('upgrader_source_selection', array('Shiroki_Theme_Overwrite', 'prepare'), 20, 4);

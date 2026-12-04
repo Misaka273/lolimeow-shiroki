@@ -55,12 +55,16 @@
         currentRequest: null,
         retryTimer: null,
         uploadRefreshTimer: null,
+        uploadInput: null,
 
         /**
-         * 上传区域沿用 WordPress 的上传 API，列表始终在自定义页面内刷新。
+         * 上传区域改为直接请求主题自己的 admin-ajax 上传接口，列表始终在自定义页面内刷新。
+         * 不再使用 WordPress 官方上传组件：主机/WAF 拦截时它只会把 4xx/5xx 或连接中断
+         * 统一报成“从服务器收到预料之外的响应”，无法给出真实失败原因。
          */
         initUploader: function() {
             const self = this;
+            const config = (typeof shirokiMediaConfig === 'undefined' || !shirokiMediaConfig) ? null : shirokiMediaConfig;
             const $area = $('.shiroki-upload-area');
             const $dropzone = $area.find('.shiroki-upload-dropzone');
             const $browse = $area.find('.shiroki-upload-select-btn');
@@ -68,43 +72,238 @@
             const $progressText = $area.find('.shiroki-upload-progress-text');
             const $progressFill = $area.find('.shiroki-upload-progress-fill');
 
+            /* 🖱️ 打开/关闭上传区域，行为与原实现保持一致 */
             $('.shiroki-upload-btn').on('click', function() {
                 $area.toggle();
-                if (self.uploader && self.uploader.supported && self.uploader.refresh) {
-                    self.uploader.refresh();
+                // ◀️ 清空已选文件，方便再次选择同一个文件时仍能触发 change
+                if (self.uploadInput) {
+                    self.uploadInput.value = '';
                 }
             });
             $area.find('.shiroki-upload-close').on('click', function() {
                 $area.hide();
             });
 
-            if (typeof wp === 'undefined' || typeof wp.Uploader !== 'function') {
-                $browse.on('click', function() {
-                    $progressText.text('上传组件未加载，请刷新页面重试。');
-                    $progress.show();
-                });
+            /* ⚠️ 本地化配置缺失时只提示并禁用选择按钮，不抛异常 */
+            if (!config || !config.uploadAction || !config.uploadNonce) {
+                $progressText.text('媒体库配置未加载，请刷新页面重试。');
+                $progress.show();
+                $browse.prop('disabled', true);
                 return;
             }
 
-            try {
-                this.uploader = new wp.Uploader({
-                    browser: $browse,
-                    dropzone: $dropzone,
-                    params: {
-                        action: 'upload-attachment',
-                        _wpnonce: shirokiMediaConfig.mediaFormNonce
-                    },
-                    added: function() {
-                        $progressText.text('正在上传...');
-                        $progressFill.css('width', '0%');
-                        $progress.show();
-                    },
-                    progress: function(attachment) {
-                        const percent = Math.max(0, Math.min(100, Number(attachment.get('percent')) || 0));
-                        $progressFill.css('width', percent + '%');
-                        $progressText.text('正在上传... ' + percent + '%');
-                    },
-                    success: function() {
+            /**
+             * 🔗 只取同源相对地址：线上可能存在 http/https、www 与非 www、端口等差异，
+             * 直接用绝对地址会让 XHR 变成跨域请求而被浏览器拦掉。
+             */
+            let endpoint = '/wp-admin/admin-ajax.php';
+            if (typeof config.ajaxUrl === 'string' && config.ajaxUrl) {
+                try {
+                    const parsed = new URL(config.ajaxUrl, window.location.href);
+                    endpoint = parsed.pathname + parsed.search;
+                } catch (error) {
+                    endpoint = '/wp-admin/admin-ajax.php';
+                }
+            }
+
+            const maxUploadSize = parseInt(config.maxUploadSize, 10) || 0;
+            let busy = false;
+
+            /**
+             * 📏 按 1024 进制把字节换算成 MB，保留 1 位小数。
+             */
+            const formatSize = function(bytes) {
+                return (bytes / 1048576).toFixed(1) + ' MB';
+            };
+
+            /**
+             * 🧹 把非 JSON 响应压成一行可读文本，避免把整段登录页/错误页塞进进度文案。
+             */
+            const previewText = function(text) {
+                const raw = typeof text === 'string' ? text : '';
+                const plain = raw.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+                if (!plain) {
+                    return '（空响应）';
+                }
+                return plain.length > 120 ? plain.slice(0, 120) + '…' : plain;
+            };
+
+            /**
+             * 🧾 接口失败时 data 可能是字符串，也可能是对象（取其中的 message 字段）。
+             */
+            const readFailureData = function(data) {
+                if (typeof data === 'string' && data) {
+                    return data;
+                }
+                if (data && typeof data === 'object' && typeof data.message === 'string' && data.message) {
+                    return data.message;
+                }
+                return '上传失败';
+            };
+
+            /**
+             * 🚧 403/413/500 补充一句中文解释，便于判断是主机限制还是安全策略拦截。
+             */
+            const appendStatusHint = function(reason, status) {
+                const hints = {
+                    403: '服务器或安全策略拦截了上传请求',
+                    413: '文件超过主机上传限制，请提高 upload_max_filesize / post_max_size',
+                    500: '服务器处理上传时出错'
+                };
+                const hint = hints[status];
+                return hint ? reason + '；' + hint : reason;
+            };
+
+            /**
+             * 🛰️ 上传单个文件，结束后回调 { name, ok, reason }。
+             */
+            const uploadOne = function(file, position, total, callback) {
+                /* 🛡️ 本地预检：超过服务器上限时直接给出可读原因，不发出请求 */
+                if (maxUploadSize > 0 && file.size > maxUploadSize) {
+                    callback({
+                        name: file.name,
+                        ok: false,
+                        reason: '文件“' + file.name + '”超过服务器上限 ' + formatSize(maxUploadSize)
+                    });
+                    return;
+                }
+
+                const formData = new FormData();
+                formData.append('action', config.uploadAction);
+                formData.append('nonce', config.uploadNonce);
+                formData.append('post_id', '0');
+                formData.append('file', file);
+
+                const xhr = new XMLHttpRequest();
+                let settled = false;
+                const settle = function(result) {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    callback(result);
+                };
+
+                /* ⚠️ 同步抛错也必须回调，否则 busy 会一直为 true，“选择文件”永久禁用 */
+                try {
+                    xhr.open('POST', endpoint, true);
+                    // ◀️ 5 分钟超时：慢速线路上的大文件也能传完，同时避免请求永久挂起
+                    xhr.timeout = 300000;
+                } catch (error) {
+                    settle({
+                        name: file.name,
+                        ok: false,
+                        reason: '上传请求无法发起：' + (error && error.message ? error.message : error)
+                    });
+                    return;
+                }
+
+                xhr.upload.onprogress = function(event) {
+                    if (!event.lengthComputable || !event.total) {
+                        return;
+                    }
+                    const current = Math.max(0, Math.min(100, Math.round((event.loaded / event.total) * 100)));
+                    const overall = Math.round(((position - 1 + event.loaded / event.total) / total) * 100);
+                    $progressFill.css('width', overall + '%');
+                    $progressText.text('正在上传 ' + position + '/' + total + '：' + file.name + ' ' + current + '%');
+                };
+
+                xhr.onload = function() {
+                    let payload = null;
+                    try {
+                        payload = JSON.parse(xhr.responseText);
+                    } catch (error) {
+                        payload = null;
+                    }
+
+                    /* ✅ 只有接口明确返回 success:true 才算成功 */
+                    if (payload && payload.success === true) {
+                        settle({ name: file.name, ok: true });
+                        return;
+                    }
+
+                    // ◀️ admin-ajax 的 wp_die('0'/'-1') 不是 JSON 对象（'-1' 解析后还是 truthy），先单独识别
+                    const rawBody = typeof xhr.responseText === 'string' ? xhr.responseText.trim() : '';
+
+                    let reason;
+                    if (rawBody === '0') {
+                        reason = '登录态失效或上传接口未注册，请刷新页面重新登录后再试';
+                    } else if (rawBody === '-1') {
+                        reason = '登录态或安全校验失效，请刷新页面重新登录后再试';
+                    } else if (payload && payload.success === false) {
+                        reason = readFailureData(payload.data);
+                    } else if (payload) {
+                        // ◀️ 是 JSON 但没有 success 字段，多见于安全插件/WAF 的自定义响应
+                        reason = '上传接口返回了无法识别的结果';
+                    } else {
+                        reason = 'HTTP ' + xhr.status + '（返回内容不是 JSON）：' + previewText(xhr.responseText);
+                    }
+
+                    settle({
+                        name: file.name,
+                        ok: false,
+                        reason: appendStatusHint(reason, xhr.status)
+                    });
+                };
+
+                /* 🚫 连接被中断/超时：主机 WAF、上传防护都会走到这里 */
+                const onNetworkFailure = function() {
+                    settle({
+                        name: file.name,
+                        ok: false,
+                        reason: '网络连接被中断（可能是主机或安全策略拦截了上传请求，或请求超时）'
+                    });
+                };
+                xhr.onerror = onNetworkFailure;
+                xhr.ontimeout = onNetworkFailure;
+
+                try {
+                    xhr.send(formData);
+                } catch (error) {
+                    settle({
+                        name: file.name,
+                        ok: false,
+                        reason: '上传请求无法发起：' + (error && error.message ? error.message : error)
+                    });
+                }
+            };
+
+            /**
+             * 📤 逐个文件串行上传，避免并发把主机或插件拖垮。
+             */
+            const uploadFiles = function(files) {
+                const list = Array.prototype.slice.call(files || []);
+                if (busy || !list.length) {
+                    return;
+                }
+
+                busy = true;
+                $browse.prop('disabled', true);
+                clearTimeout(self.uploadRefreshTimer);
+                self.uploadRefreshTimer = null;
+                $progressFill.css('width', '0%');
+                $progressText.text('正在上传 1/' + list.length + '：' + list[0].name + ' 0%');
+                $progress.show();
+
+                const results = [];
+                let index = 0;
+
+                const finish = function(all) {
+                    busy = false;
+                    $browse.prop('disabled', false);
+
+                    const failed = [];
+                    let successCount = 0;
+                    for (let i = 0; i < all.length; i++) {
+                        if (all[i].ok) {
+                            successCount++;
+                        } else {
+                            failed.push(all[i]);
+                        }
+                    }
+
+                    /* ✅ 全部成功：沿用原有的 700ms 延时刷新逻辑 */
+                    if (!failed.length) {
                         $progressFill.css('width', '100%');
                         $progressText.text('上传成功，正在刷新媒体库...');
                         clearTimeout(self.uploadRefreshTimer);
@@ -112,21 +311,100 @@
                             $progress.hide();
                             self.resetAndReload();
                         }, 700);
-                    },
-                    error: function(message) {
-                        $progressText.text(message || '上传失败，请重试。');
-                        $progress.show();
+                        return;
                     }
-                });
-                if (!this.uploader.supported) {
-                    $progressText.text('当前浏览器不支持此上传方式。');
+
+                    /* ❌ 有失败：不隐藏上传区域，成功项仍刷新到列表，失败原因常驻可见 */
+                    const reasons = [];
+                    for (let i = 0; i < failed.length && reasons.length < 2; i++) {
+                        reasons.push(failed[i].reason);
+                    }
+                    const failText = '成功 ' + successCount + ' 个，失败 ' + failed.length + ' 个：'
+                        + reasons.join('；')
+                        + '（成功项已刷新到列表；失败项请修正后重传，避免重复上传）';
+                    $progressFill.css('width', Math.round((successCount / all.length) * 100) + '%');
+                    $progressText.text(failText);
                     $progress.show();
-                }
-            } catch (error) {
-                console.error('媒体上传组件初始化失败', error);
-                $progressText.text('上传组件未加载，请刷新页面重试。');
-                $progress.show();
+                    if (window.console && console.warn) {
+                        console.warn('媒体库上传失败明细', all);
+                    }
+
+                    // ◀️ 已成功的文件也要出现在网格里，避免用户整批重传产生重复附件
+                    self.resetAndReload();
+                    // ◀️ 刷新后重新写回文案并保持可见（resetAndReload 目前不清理进度区，这里兜底）
+                    $progressText.text(failText);
+                    $progress.show();
+                };
+
+                const next = function() {
+                    if (index >= list.length) {
+                        finish(results);
+                        return;
+                    }
+                    const file = list[index];
+                    uploadOne(file, index + 1, list.length, function(result) {
+                        results.push(result);
+                        index++;
+                        next();
+                    });
+                };
+
+                next();
+            };
+
+            /* 📦 隐藏的文件控件只创建一次，供“选择文件”使用 */
+            if (!self.uploadInput) {
+                const created = document.createElement('input');
+                created.type = 'file';
+                created.multiple = true;
+                created.style.display = 'none';
+                $area.append(created);
+                created.addEventListener('change', function() {
+                    uploadFiles(created.files);
+                });
+                self.uploadInput = created;
             }
+            const input = self.uploadInput;
+
+            /* 📁 选择文件 */
+            $browse.on('click', function() {
+                if (busy) {
+                    return;
+                }
+                input.value = '';
+                input.click();
+            });
+
+            /* 🖱️ 拖拽上传：dragover/drop 必须阻止默认行为，否则浏览器会直接打开文件 */
+            $dropzone.on('dragover', function(event) {
+                event.preventDefault();
+                event.stopPropagation();
+                // ◀️ 上传中不高亮，避免让人误以为新拖入的文件已被接收
+                if (busy) {
+                    $dropzone.removeClass('drag-over');
+                    return;
+                }
+                $dropzone.addClass('drag-over');
+            });
+            $dropzone.on('dragleave', function() {
+                $dropzone.removeClass('drag-over');
+            });
+            $dropzone.on('drop', function(event) {
+                event.preventDefault();
+                event.stopPropagation();
+                $dropzone.removeClass('drag-over');
+
+                /* ⏳ 上传中拖入的文件不排队也不发请求，只给出明确提示 */
+                if (busy) {
+                    $progressText.text('正在上传，请等待当前批次完成后再拖入');
+                    $progress.show();
+                    return;
+                }
+
+                const original = event.originalEvent;
+                const dropped = original && original.dataTransfer ? original.dataTransfer.files : null;
+                uploadFiles(dropped);
+            });
         },
 
         /**
@@ -281,6 +559,9 @@
         },
 
         resetAndReload: function() {
+            // ◀️ 取消尚未执行的上传后刷新，避免切换筛选/搜索时重复加载
+            clearTimeout(this.uploadRefreshTimer);
+            this.uploadRefreshTimer = null;
             // 使旧响应失效，再取消旧请求，避免快速切换条件时渲染过期结果。
             this.state.requestId++;
             clearTimeout(this.retryTimer);
